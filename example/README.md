@@ -25,10 +25,12 @@ I0301 14:17:48.002913 11040 http_server.cc:4637] Started HTTPService at 0.0.0.0:
 I0301 14:17:48.044199 11040 http_server.cc:320] Started Metrics Service at 0.0.0.0:8002
 ```
 
-## 服务端调用测试
-通过调用client.py 进行测试：
-```
+## 客户端调用测试
+在客户端 Python 环境安装 NumPy 和 Triton HTTP 客户端，然后运行 `client.py`。脚本默认连接 `localhost:8000`。
+
+```bash
 cd example
+python -m pip install 'tritonclient[http]' numpy
 python client.py
 ```
 
