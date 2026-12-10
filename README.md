@@ -39,10 +39,15 @@ triton inference server 提供了Custom backend 接口，允许通过自定义ba
 |  锁核 |配置每一条stream使用Cube以及Vector核心数量，以便多stream情况下提高吞吐| √ |
 |  非0轴动态 |支持非0轴情况下的动态shape| √ * |
 |  自动配置 | 支持onnx模型自动读取input、output免配置| √ |
-* 若output中包含动态轴，在导出onnx时需指定其与input中轴的关系，详情请查看 [Torch模型转换为onnx](docs/快速入门.md#执行推理)  
+|  输出形状执行期解析 | 输出某维只能在图执行后确定（NonZero、CTC解码、Unique等）时，从NPU真实输出解析形状与字节数 | √ ** |
+* 若output中包含动态轴，建议在导出onnx时指定其与input中轴的关系，详情请查看 [Torch模型转换为onnx](docs/快速入门.md#执行推理)  
+** 若output中的动态轴既不在input中出现、也无法由input计算得出（如非零元素个数、解码时间步），无需强行给出具体值：config 中该维写 `-1`（或整个条目只写 `name`/`data_type`）即可，backend 会在执行后按真实输出解析。同一请求内该输出各样本形状需一致，不同请求之间可以不同。  
 
 ## 快速入门
 用户可参考 [快速入门](docs/快速入门.md) 文档，从0-1掌握如何使用该backend快速接入NPU，实现小模型服务化。
+
+### 编译依赖版本
+编译需要 **CANN toolkit**、**onnxruntime 1.23.2**（官方 C++ 发行包，含 `include/` 与 `lib/`）以及已安装的 **Triton Inference Server**。onnxruntime 的头文件与动态库必须同版本，用更低版本（如 1.12）的头文件会因缺少 `Session::GetInputNames()`、无参 `GetSymbolicDimensions()` 而编译失败；也不要拿 `pip` wheel 里的 `libonnxruntime.so` 去配另一版本的头文件。完整要求与安装方式见 [编译环境要求](docs/快速入门.md#编译环境要求)。
 
 ## 问题定位&工具
 在服务启动、推理过程中遇到问题，可参考[问题定位](docs/问题定位.md) 文档，定位具体问题

@@ -279,6 +279,7 @@ private:
     TRITONSERVER_Error *CheckConfigIO();
     TRITONSERVER_Error *AutoCompleteConfig();
     TRITONSERVER_Error *AutoCompleteIO(const char *key, const std::vector<OnnxTensorInfo> &io_infos);
+    bool HasCompleteIo(const char *key);
     TRITONSERVER_Error *AutoCompleteMaxBatch();
     TRITONSERVER_Error *PreNegativeOne();
 

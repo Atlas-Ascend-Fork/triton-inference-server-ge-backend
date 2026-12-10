@@ -227,7 +227,17 @@ TRITONSERVER_Error *ModelState::ParseTensorInfo(common::TritonJson::Value &tenso
 
     std::string data_type;
     RETURN_IF_ERROR(tensor.MemberAsString("data_type", &data_type));
-    client_tensor.dtype_ = data_type_map[data_type];
+    // operator[] 遇到未知类型会静默插入 0，把非法 data_type 变成一个无效 dtype 继续跑；
+    // 这里改成查不到就报错，配合上面 ParseModelConfig 的错误传播才能真正拦住畸形 config
+    const auto dtype_iter = data_type_map.find(data_type);
+    if (dtype_iter == data_type_map.end()) {
+        return TRITONSERVER_ErrorNew(
+            TRITONSERVER_ERROR_INVALID_ARG,
+            (std::string("unknown data_type '") + data_type + "' for " + (is_input ? "input" : "output") + " '" +
+             name + "'")
+                .c_str());
+    }
+    client_tensor.dtype_ = dtype_iter->second;
 
     common::TritonJson::Value dims;
     RETURN_IF_ERROR(tensor.MemberAsArray("dims", &dims));
@@ -324,12 +334,15 @@ TRITONSERVER_Error *ModelState::ParseModelConfig()
 {
     common::TritonJson::Value inputs;
     common::TritonJson::Value outputs;
-    model_config_.MemberAsArray("input", &inputs);
-    model_config_.MemberAsArray("output", &outputs);
-    model_config_.MemberAsString("name", &model_name_);
-    ParseInputTensors(inputs);
-    ParseOutputTensors(outputs);
-    ParseDynamicBatching();
+    // 这里的每一步都可能失败（config 字段缺失/类型不对）。以前六个返回值都被丢掉再无条件
+    // return nullptr，结果既泄漏 TRITONSERVER_Error 对象，又让调用方拿着解析到一半的
+    // input_client_tensor_ 继续初始化（issue #89）。
+    RETURN_IF_ERROR(model_config_.MemberAsArray("input", &inputs));
+    RETURN_IF_ERROR(model_config_.MemberAsArray("output", &outputs));
+    RETURN_IF_ERROR(model_config_.MemberAsString("name", &model_name_));
+    RETURN_IF_ERROR(ParseInputTensors(inputs));
+    RETURN_IF_ERROR(ParseOutputTensors(outputs));
+    RETURN_IF_ERROR(ParseDynamicBatching());
     LOG_MESSAGE(TRITONSERVER_LOG_INFO, (std::string("max_batch_size ") + std::to_string(MaxBatchSize())).c_str());
 
     return nullptr;
@@ -754,7 +767,13 @@ ModelState::ModelState(TRITONBACKEND_Model *triton_model) : BackendModel(triton_
 
     InitializeBackendConfig(triton_model);
     DisposeConfig();
-    ParseModelConfig();
+    // 构造函数没法返回错误码，转成异常上抛（ModelState::Create 会捕获并转成 TRITONSERVER_Error）
+    TRITONSERVER_Error *config_error = ParseModelConfig();
+    if (config_error != nullptr) {
+        const std::string config_message = TRITONSERVER_ErrorMessage(config_error);
+        TRITONSERVER_ErrorDelete(config_error);
+        throw std::runtime_error("failed to parse model config: " + config_message);
+    }
     ParseInstanceGroupConfig();
     ParseModelParametersConfig();
     FindModelFile();
@@ -969,13 +988,16 @@ TRITONSERVER_Error *ModelState::CreateInputdimToOutputdim()
                 (std::string("negativeOne.size() ") + std::to_string(negativeOne.size())).c_str());
     for (size_t i = 0; i < negativeOne.size(); i++) {
         pair<size_t, size_t> p1 = negativeOne[i];
-        string temp = output_client_tensor_[p1.first].dim_name_[p1.second];
+        // dim_name_ 可能比 dims_ 短（ONNX 没有给该输出全部维度符号名），越界会让进程崩掉
+        const std::vector<std::string> &dim_names = output_client_tensor_[p1.first].dim_name_;
+        string temp = p1.second < dim_names.size() ? dim_names[p1.second] : string();
         if (temp == "") {
-            LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
+            // 没有符号名的 -1 维无法用表达式推导，保留到执行后从 GE 的输出形状里取
+            LOG_MESSAGE(TRITONSERVER_LOG_INFO,
                         (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[i].name_ +
-                         " dimension " + to_string(p1.second) + " key is empty")
+                         " dimension " + to_string(p1.second) + " key is empty, shape will be resolved after execution")
                             .c_str());
-            return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_UNSUPPORTED, (std::string("-1 dim has no name")).c_str());
+            continue;
         }
         if (output_client_tensor_[p1.first].dims_[p1.second] != -1) {
             LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
@@ -987,7 +1009,18 @@ TRITONSERVER_Error *ModelState::CreateInputdimToOutputdim()
         unordered_set<std::string> umap1 = ExtractVariables(temp);
         Express ex;
         ex.expressName = temp;
-        RETURN_IF_ERROR(FindOutputDim(umap1, ex));
+        TRITONSERVER_Error *find_error = FindOutputDim(umap1, ex);
+        if (find_error != nullptr) {
+            // 表达式里的符号维在输入里找不到（NonZero/Unique 这类形状与输入无关的输出），
+            // 说明该维的形状只能在 GE 执行完之后才能知道，跳过表达式映射、交给执行期处理
+            LOG_MESSAGE(TRITONSERVER_LOG_INFO,
+                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[i].name_ +
+                         " dimension " + to_string(p1.second) + " refers to '" + temp +
+                         "' which is not an input dimension, shape will be resolved after execution")
+                            .c_str());
+            TRITONSERVER_ErrorDelete(find_error);
+            continue;
+        }
         input_dim_map_output_dim[{p1.first, p1.second}] = ex;
     }
     LogInputDimMapOutputDim();
@@ -1032,6 +1065,10 @@ void ModelState::ChangeOutputdim()
         index = 1;
     }
     for (size_t i = 0; i < output_client_tensor_.size(); i++) {
+        if (static_cast<size_t>(index) >= output_client_tensor_[i].dim_name_.size()) {
+            // 该输出没有对应的符号名（例如运行期才确定形状），不需要改表达式
+            continue;
+        }
         output_client_tensor_[i].dim_name_[index] = "((seq_len*1)-0)/1";
     }
 }
@@ -1381,9 +1418,51 @@ void ModelState::AddDimName()
     }
 }
 
+// 判断配置里已有的 input/output 是否信息完整（name、data_type、非空 dims）。
+// 只有完全完整时才跳过自动补全，否则按 ONNX 重新填写，避免“配置里写了名字
+// 但没写 dims”这种最常见的半配置场景被当成无需补全。
+bool ModelState::HasCompleteIo(const char *key)
+{
+    common::TritonJson::Value ios;
+    if (!ModelConfig().Find(key, &ios)) {
+        return false;
+    }
+
+    size_t io_count = ios.ArraySize();
+    if (io_count == 0) {
+        return false;
+    }
+
+    for (size_t i = 0; i < io_count; i++) {
+        common::TritonJson::Value io;
+        if (ios.IndexAsObject(i, &io) != TRITONJSON_STATUSSUCCESS) {
+            return false;
+        }
+
+        std::string name;
+        if (io.MemberAsString("name", &name) != TRITONJSON_STATUSSUCCESS || name.empty()) {
+            return false;
+        }
+
+        std::string data_type;
+        if (io.MemberAsString("data_type", &data_type) != TRITONJSON_STATUSSUCCESS || data_type.empty()) {
+            return false;
+        }
+
+        common::TritonJson::Value dims;
+        if (io.MemberAsArray("dims", &dims) != TRITONJSON_STATUSSUCCESS || dims.ArraySize() == 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 TRITONSERVER_Error *ModelState::AutoCompleteConfig()
 {
-    if (input_count_ > 0 && output_count_ > 0) {
+    const bool need_input = !HasCompleteIo("input");
+    const bool need_output = !HasCompleteIo("output");
+    if (!need_input && !need_output) {
         AddDimName();
         LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, "no need auto config");
         return nullptr;  // success
@@ -1391,7 +1470,7 @@ TRITONSERVER_Error *ModelState::AutoCompleteConfig()
 
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, "Start AutoCompleteConfig!");
     ModelState::ModelMode modelmode = GetModelNode();
-    if (input_count_ == 0) {
+    if (need_input) {
         RETURN_IF_ERROR(AutoCompleteIO("input", input_onnx_tensor_));
         input_client_tensor_ = input_onnx_tensor_;
         input_count_ = input_onnx_tensor_.size();
@@ -1403,7 +1482,7 @@ TRITONSERVER_Error *ModelState::AutoCompleteConfig()
         }
     }
 
-    if (output_count_ == 0) {
+    if (need_output) {
         RETURN_IF_ERROR(AutoCompleteIO("output", output_onnx_tensor_));
         output_client_tensor_ = output_onnx_tensor_;
         output_count_ = output_onnx_tensor_.size();

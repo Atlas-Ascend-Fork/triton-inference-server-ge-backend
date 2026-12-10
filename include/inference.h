@@ -55,7 +55,20 @@ public:
     void GetExecutionBatchParams(int batch, int &exec_batch, int &cycle_count);
 
     int CheckInferenceResult(int success_count, int invalid_count, int total_instances);
-    std::unique_ptr<int64_t[]> CreateOutputShape(size_t output_index, uint32_t &size, int batch_total);
+    std::unique_ptr<int64_t[]> CreateOutputShape(size_t output_index, uint32_t &size, int batch_total,
+                                                 int item_index);
+
+    // 输出形状只能在执行后从 GE 取得（-1 维无法由输入推导）时的处理
+    int InitRuntimeOutputFlags(int batch_total);
+    bool NeedsRuntimeOutputShape(size_t output_index) const;
+    int ResolveRuntimeOutputShape(size_t output_index, gert::Tensor &output, int exec_batch, int item_offset,
+                                  void *&host_buffer);
+    // ResolveRuntimeOutputShape 的分解步骤，避免单个函数过长
+    void CollectRuntimeOutputDims(gert::Tensor &output, std::vector<int64_t> &dims) const;
+    int ValidateRuntimeOutputShape(size_t output_index, const std::vector<int64_t> &dims, int64_t total_bytes,
+                                   int exec_batch);
+    int StageRuntimeOutput(size_t output_index, const std::vector<int64_t> &dims, gert::Tensor &output, int exec_batch,
+                           int item_offset, void *&host_buffer);
 
     int Start();
     void InitTypeMappings();
@@ -64,12 +77,12 @@ public:
 
     void CalculateCombineBatchDistribution(std::vector<int> &input_offset, const std::vector<int> &batch_combine);
     int BuildComblineResponse(TRITONBACKEND_Request *request, const std::vector<void *> &outhost_buffer_,
-                              const std::vector<int64_t> &outsize, int batch_total, int input_offset,
-                              const std::vector<int64_t> &outhost_line_size_, RequestTimestamps &timestamps);
+                              const std::vector<int64_t> &output_offsets, const std::vector<int64_t> &outsize,
+                              int batch_total, int item_offset, RequestTimestamps &timestamps);
     int GetTotalBatch(const std::vector<int> &batch_result);
 
     int BuildSingleCombineOutput(TRITONBACKEND_Response *response, size_t output_index, void *outhost_buffer,
-                                 int64_t buffer_size, int batch_total);
+                                 int64_t buffer_size, int batch_total, int item_index);
     void JoinAllThreads(std::vector<std::thread> &threads);
     ModelState *model_state_ = nullptr;
 
@@ -80,6 +93,21 @@ public:
     };
     std::vector<ModelTensorInfo> input_tensor_info_;
     std::vector<ModelTensorInfo> output_tensor_info_;
+    // 每个输出是否需要执行后取形状；运行期形状的输出按 item 记账，
+    // 因为同一个合并 batch 里每个 item 的输出大小可能不同（如 NonZero）。
+    std::vector<bool> output_runtime_shape_;
+    struct RuntimeOutputLayout {
+        std::vector<int64_t> item_offsets;            // 长度 batch_total + 1，item 的累计字节偏移
+        std::vector<std::vector<int64_t>> item_dims;  // 长度 batch_total，每个 item 的形状（含 batch 维）
+        int64_t host_capacity = 0;                    // 主机缓冲当前分配的容量
+    };
+    std::vector<RuntimeOutputLayout> runtime_layout_;
+    // 多实例并行执行时，运行期输出的容量与主机缓冲指针属于共享状态。
+    // 扩容会切换缓冲地址，若不在同一把锁内完成"扩容+回拷"，先拿到旧地址的线程会把
+    // 数据写进已废弃的旧块。因此用一把锁把这两步一起保护（回拷串行，换取正确性）。
+    std::mutex runtime_output_mutex_;
+    // 本批合并进来的请求数：为 1 时整批输出都属于该请求，运行期形状无需按请求拆分
+    int current_request_count_ = 0;
     void SetTensorInfo(ModelState *model_state_);
     bool IsOperator(char c);
     int GetPriority(char op);
@@ -187,6 +215,10 @@ public:
                               const std::vector<void *> &outhost_buffer_, const std::vector<int> &batch_result,
                               const std::vector<int> &input_offset, const std::vector<int64_t> &outhost_line_size_,
                               RequestTimestamps &timestamps);
+    // 计算某个请求在某个输出上的字节区间（运行期形状与静态形状两种来源）
+    int BuildRequestOutputRange(size_t output_index, int item_offset, int item_count,
+                                const std::vector<int64_t> &outhost_line_size_, int64_t &byte_offset,
+                                int64_t &byte_size);
 
     // 每请求耗时统计的辅助方法
     void ResetInstanceComputeEnd(const std::vector<Scheduler::Instance *> &instances);

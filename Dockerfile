@@ -125,7 +125,13 @@ RUN . /usr/local/Ascend/ascend-toolkit/set_env.sh
 RUN echo "export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:\$LD_LIBRARY_PATH" >> ~/.bashrc && \
     echo "source /usr/local/Ascend/ascend-toolkit/set_env.sh" >> ~/.bashrc
 
-# onnxruntime 支持 2.1.0 版本自动获取onnx文件配置特性
+# NVIDIA Triton 2.1.0 起支持从 onnxruntime 自动获取模型 input/output 配置。
+# 这里安装 onnxruntime 的 **C++ 发行包**（含 include/ 与 lib/），版本固定 1.23.2：
+#   - 本镜像基础镜像是 aarch64，取 onnxruntime-linux-aarch64-1.23.2.tgz；
+#     在 x86_64 上构建请换成 onnxruntime-linux-x64-1.23.2.tgz。
+#   - 头文件与动态库必须同版本。低于 1.23 的头文件缺少 Session::GetInputNames()
+#     与无参 GetSymbolicDimensions()，会导致 src/model_state.cpp 编译失败；
+#     也不要用 pip wheel 里的 libonnxruntime.so 配另一版本的头文件。
 RUN cd /opt && \
     wget --no-check-certificate https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-aarch64-1.23.2.tgz && \
     tar -zxvf onnxruntime-linux-aarch64-1.23.2.tgz  && \

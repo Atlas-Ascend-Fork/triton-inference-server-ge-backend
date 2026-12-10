@@ -4,7 +4,9 @@
 #include <cctype>
 
 #include "inference.h"
+#include "output_layout.h"
 #include "output_size.h"
+#include "shape_policy.h"
 #include "utils.h"
 
 #include <limits>
@@ -210,22 +212,16 @@ void Inference::JoinAllThreads(std::vector<std::thread> &threads)
 void Inference::CalculateBatchDistribution(int batch_total, size_t instance_count, std::vector<int> &instance_offset,
                                            std::vector<int> &batch_result)
 {
-    instance_offset.resize(instance_count, 0);
-    batch_result.resize(instance_count, 0);
-
-    size_t base = batch_total / instance_count;
-    size_t remainder = batch_total % instance_count;
-
-    for (size_t i = 0; i < instance_count; ++i) {
-        batch_result[i] = base;
-        if (i < remainder) {
-            batch_result[i] += 1;
-        }
+    output_layout::BatchDistribution distribution = output_layout::DistributeBatch(batch_total, instance_count);
+    if (!distribution.ok) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, (std::string("batch distribution failed: ") + distribution.error).c_str());
+        instance_offset.assign(instance_count, 0);
+        batch_result.assign(instance_count, 0);
+        return;
     }
 
-    for (size_t i = 1; i < instance_count; ++i) {
-        instance_offset[i] = instance_offset[i - 1] + batch_result[i - 1];
-    }
+    instance_offset = distribution.offsets;
+    batch_result = distribution.batches;
 }
 
 int Inference::AllocateSingleMemoryV2(ModelState *model_state, size_t j, std::vector<void *> &indev_buffer_,
@@ -488,7 +484,20 @@ int Inference::PrepareOutputBuffersV2(std::vector<void *> &outhost_buffer_, std:
 {
     aclError acl_ret;
 
+    if (InitRuntimeOutputFlags(batch_total) != RET_OK) {
+        return RET_ERR;
+    }
+
     for (size_t j = 0; j < model_state_->GetOutputCount(); j++) {
+        if (NeedsRuntimeOutputShape(j)) {
+            // 形状未知，先占位；真正的字节数和形状在执行后由 ResolveRuntimeOutputShape 填
+            LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
+                        (std::string("output ") + std::to_string(j) + " shape resolved after execution").c_str());
+            outhost_buffer_.push_back(nullptr);
+            outsize.push_back(0);
+            outhost_line_size_.push_back(0);
+            continue;
+        }
         size_t sample_element_size = GetValueByKey(model_state_->GetOutputClientTensors()[j].dtype_);
         vector<int64_t> dims_out = output_tensor_info_[j].tensor_dims_;
         const bool include_batch = model_state_->GetInferMode() == ModelState::InferMode::DYNAMICMODEL ||
@@ -533,6 +542,11 @@ void Inference::FreeHostResourcesV2(std::vector<void *> &outhost_buffer_)
         aclrtFreeHost(outhost_buffer_[i]);
     }
     outhost_buffer_.clear();
+
+    std::lock_guard<std::mutex> lock(runtime_output_mutex_);
+    for (auto &layout : runtime_layout_) {
+        layout.host_capacity = 0;
+    }
 }
 
 // 构建输入张量
@@ -681,11 +695,25 @@ int Inference::CopyOutputsToHostV2(std::vector<void *> &outhost_buffer_, std::ve
 {
     for (size_t j = 0; j < model_state_->GetOutputCount(); j++) {
         int64_t total_out_size = 0;
+        if (NeedsRuntimeOutputShape(j)) {
+            // 形状运行期才知道：每个 item 的大小可能不同，按 item 记账、扩容并回拷，
+            // 这三步在 ResolveRuntimeOutputShape 内部同一把锁内完成（多实例会并发进入）。
+            if (ResolveRuntimeOutputShape(j, outputs[j], exec_batch, offset, outhost_buffer_[j]) != RET_OK) {
+                return RET_ERR;
+            }
+            continue;
+        }
+
+        int64_t byte_offset = 0;
         if (!CheckedMultiplyOutputSize(outhost_line_size_[j], exec_batch, total_out_size)) {
             LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "output copy size exceeds int64 range");
             return RET_ERR;
         }
-        void *dst_ptr = (void *)((BYTE_PTR)outhost_buffer_[j] + offset * outhost_line_size_[j]);
+        if (!output_layout::SliceByteOffset(outhost_line_size_[j], offset, byte_offset)) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "output copy offset exceeds int64 range");
+            return RET_ERR;
+        }
+        void *dst_ptr = (void *)((BYTE_PTR)outhost_buffer_[j] + byte_offset);
         aclError acl_ret =
             aclrtMemcpy(dst_ptr, total_out_size, outputs[j].GetAddr(), total_out_size, ACL_MEMCPY_DEVICE_TO_HOST);
         if (acl_ret != ACL_SUCCESS) {
@@ -695,6 +723,152 @@ int Inference::CopyOutputsToHostV2(std::vector<void *> &outhost_buffer_, std::ve
         }
     }
     return RET_OK;
+}
+
+// 标记哪些输出必须等执行完才能知道形状
+int Inference::InitRuntimeOutputFlags(int batch_total)
+{
+    const size_t output_count = model_state_->GetOutputCount();
+    std::lock_guard<std::mutex> lock(runtime_output_mutex_);
+    output_runtime_shape_.assign(output_count, false);
+    runtime_layout_.assign(output_count, RuntimeOutputLayout{});
+    for (size_t j = 0; j < output_count; j++) {
+        output_runtime_shape_[j] = shape_policy::NeedsRuntimeShape(output_tensor_info_[j].tensor_dims_);
+        if (output_runtime_shape_[j]) {
+            runtime_layout_[j].item_offsets.assign(static_cast<size_t>(batch_total) + 1, 0);
+            runtime_layout_[j].item_dims.assign(static_cast<size_t>(batch_total), std::vector<int64_t>{});
+            LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
+                        (std::string("output ") + std::to_string(j) + " still has unknown dims after calculation")
+                            .c_str());
+        }
+    }
+    return RET_OK;
+}
+
+bool Inference::NeedsRuntimeOutputShape(size_t output_index) const
+{
+    return output_index < output_runtime_shape_.size() && output_runtime_shape_[output_index];
+}
+
+// 取 GE 返回张量的形状
+void Inference::CollectRuntimeOutputDims(gert::Tensor &output, std::vector<int64_t> &dims) const
+{
+    const gert::Shape &origin_shape = output.GetOriginShape();
+    dims.clear();
+    dims.reserve(origin_shape.GetDimNum());
+    for (size_t k = 0; k < origin_shape.GetDimNum(); k++) {
+        dims.push_back(origin_shape.GetDim(k));
+    }
+}
+
+// 校验 GE 返回的形状：字节数要和 GetSize() 对得上，且一次执行多个 item 时必须真的含 batch 维。
+// 像 NonZero 这种输出与 batch 无关的模型，一次执行没办法拆成每 item 一段，这里明确拒绝，
+// 避免算出静默错误的内存偏移。
+int Inference::ValidateRuntimeOutputShape(size_t output_index, const std::vector<int64_t> &dims, int64_t total_bytes,
+                                          int exec_batch)
+{
+    output_layout::OutputBytes shape_bytes =
+        output_layout::StaticOutputBytes(GetValueByKey(model_state_->GetOutputClientTensors()[output_index].dtype_),
+                                         dims, false, 1);
+    if (shape_bytes.ok && shape_bytes.total_bytes != total_bytes) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("runtime output ") + std::to_string(output_index) + " shape bytes " +
+                     std::to_string(shape_bytes.total_bytes) + " mismatch tensor size " + std::to_string(total_bytes))
+                        .c_str());
+        return RET_ERR;
+    }
+
+    // 一次执行跨多个请求、且 GE 返回的形状不含 batch 维时才真的无法按请求拆分：
+// 那种情况下整个张量是一个整体（如 NonZero 的输出），按字节均分给各请求会错位。
+// 若这批只属于一个请求（请求自身带 batch，如 max_batch_size=0 时输入第 0 维是 2），
+// 整个张量本来就归它，均分后按 item 区间整体切片是正确的，不能拒绝。
+    if (exec_batch > 1 && current_request_count_ > 1) {
+        const size_t config_rank = output_tensor_info_[output_index].tensor_dims_.size();
+        const bool ge_has_batch =
+            !dims.empty() && dims.size() == config_rank + 1 && dims[0] == static_cast<int64_t>(exec_batch);
+        if (!ge_has_batch) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("runtime output ") + std::to_string(output_index) +
+                         " has no batch dim but was executed with batch " + std::to_string(exec_batch) +
+                         "; such an output cannot be split per item, run this model without batching")
+                            .c_str());
+            return RET_ERR;
+        }
+    }
+    return RET_OK;
+}
+
+// 锁内完成：按 item 记账 → 需要时扩容主机缓冲 → 直接回拷本次执行的数据。
+// 扩容会切换缓冲地址，所以"扩容"和"回拷"必须在同一把锁内，否则先算出目标地址的线程
+// 会把数据写进已被替换掉的旧块（数据丢失）。用串行回拷换正确性。
+int Inference::StageRuntimeOutput(size_t output_index, const std::vector<int64_t> &dims, gert::Tensor &output,
+                                  int exec_batch, int item_offset, void *&host_buffer)
+{
+    const int64_t total_bytes = static_cast<int64_t>(output.GetSize());
+    std::lock_guard<std::mutex> lock(runtime_output_mutex_);
+    RuntimeOutputLayout &layout = runtime_layout_[output_index];
+
+    std::string error;
+    if (!output_layout::AppendItemBytes(layout.item_offsets, item_offset, exec_batch, total_bytes, error)) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("runtime output ") + std::to_string(output_index) + " layout failed: " + error)
+                        .c_str());
+        return RET_ERR;
+    }
+    for (int i = 0; i < exec_batch; i++) {
+        layout.item_dims[static_cast<size_t>(item_offset + i)] = dims;
+    }
+
+    const int64_t byte_offset = layout.item_offsets[static_cast<size_t>(item_offset)];
+    const int64_t byte_size = layout.item_offsets[static_cast<size_t>(item_offset + exec_batch)] - byte_offset;
+    if (byte_size <= 0) {
+        // 空输出是合法结果（例如 NonZero 没有任何非零元素），没有字节需要回拷
+        return RET_OK;
+    }
+
+    const int64_t needed = byte_offset + byte_size;
+    const int64_t new_capacity = output_layout::NextHostCapacity(layout.host_capacity, needed);
+    if (new_capacity > 0) {
+        void *new_buffer = nullptr;
+        aclError acl_ret = aclrtMallocHost(&new_buffer, new_capacity);
+        if (acl_ret != ACL_SUCCESS) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("malloc runtime output host buffer failed, ret is:") +
+                         std::to_string(static_cast<int>(acl_ret)))
+                            .c_str());
+            return RET_ERR;
+        }
+        if (host_buffer != nullptr && layout.host_capacity > 0) {
+            std::copy((BYTE_PTR)host_buffer, (BYTE_PTR)host_buffer + layout.host_capacity, (BYTE_PTR)new_buffer);
+            // 所有回拷都在本锁内，不可能有线程仍在用旧缓冲，可以立即释放
+            aclrtFreeHost(host_buffer);
+        }
+        host_buffer = new_buffer;
+        layout.host_capacity = new_capacity;
+    }
+
+    void *dst_ptr = (void *)((BYTE_PTR)host_buffer + byte_offset);
+    aclError acl_ret = aclrtMemcpy(dst_ptr, byte_size, output.GetAddr(), byte_size, ACL_MEMCPY_DEVICE_TO_HOST);
+    if (acl_ret != ACL_SUCCESS) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("aclrtMemcpy output is failed, ret code is ") + std::to_string(acl_ret)).c_str());
+        return RET_ERR;
+    }
+    return RET_OK;
+}
+
+// 用 GE 返回的实际形状/字节数确定本次执行产生的输出布局，并把该 item 区间的数据
+// 直接回拷到主机缓冲。同一个合并 batch 里不同 item 的输出大小可以不同（例如 NonZero），
+// 因此这里只按 item 记账，不再要求整批等长。
+int Inference::ResolveRuntimeOutputShape(size_t output_index, gert::Tensor &output, int exec_batch, int item_offset,
+                                         void *&host_buffer)
+{
+    std::vector<int64_t> dims;
+    CollectRuntimeOutputDims(output, dims);
+    if (ValidateRuntimeOutputShape(output_index, dims, static_cast<int64_t>(output.GetSize()), exec_batch) != RET_OK) {
+        return RET_ERR;
+    }
+    return StageRuntimeOutput(output_index, dims, output, exec_batch, item_offset, host_buffer);
 }
 
 int Inference::ExecuteInferenceCycleV2(Scheduler::Instance *instance, std::vector<void *> &indev_buffer_,
@@ -728,6 +902,11 @@ int Inference::PrepareOutputTensors(std::vector<int64_t> &outhost_line_size_, in
     outputs.resize(model_state_->GetOutputCount());
 
     for (size_t j = 0; j < model_state_->GetOutputCount(); j++) {
+        if (NeedsRuntimeOutputShape(j)) {
+            // 交给 GE 分配输出内存，执行后从 tensor 里读回形状和地址
+            outputs[j] = gert::Tensor{};
+            continue;
+        }
         int64_t total_out_size = 0;
         if (!CheckedMultiplyOutputSize(outhost_line_size_[j], exec_batch, total_out_size)) {
             LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "output allocation size exceeds int64 range");
@@ -969,6 +1148,8 @@ int Inference::PrepareInferenceData(int batch_total, const std::vector<TRITONBAC
                                     std::vector<void *> &outhost_buffer_, std::vector<int64_t> &outsize,
                                     std::vector<int64_t> &outhost_line_size_)
 {
+    // 记录本批合并了多少个请求：运行期形状的输出能否按字节拆给各请求取决于这一点
+    current_request_count_ = static_cast<int>(batch_tasks.size());
     // 提取输入信息
     if (ExtractCombineInputInfoV2(batch_total, batch_tasks, batch_result, input_offset, indev_buffer_,
                                   indev_line_size_) != RET_OK) {
@@ -1009,6 +1190,45 @@ int Inference::DispatchInference(const std::vector<Scheduler::Instance *> &insta
     return RET_OK;
 }
 
+// 计算某个请求在某个输出上的字节区间：运行期形状按 item 记账取，静态形状按行字节乘 batch 数。
+int Inference::BuildRequestOutputRange(size_t output_index, int item_offset, int item_count,
+                                       const std::vector<int64_t> &outhost_line_size_, int64_t &byte_offset,
+                                       int64_t &byte_size)
+{
+    if (NeedsRuntimeOutputShape(output_index)) {
+        const RuntimeOutputLayout &layout = runtime_layout_[output_index];
+        const bool include_batch = model_state_->GetInferMode() == ModelState::InferMode::DYNAMICMODEL ||
+                                   model_state_->GetDynamicBatchSupport();
+        // GE 返回的形状是否带 batch 维，按 rank 与配置对比判断（带则首维是 batch，不参与比较）
+        const size_t config_rank = output_tensor_info_[output_index].tensor_dims_.size();
+        const bool skip_first_dim = include_batch && static_cast<size_t>(item_offset) < layout.item_dims.size() &&
+                                    layout.item_dims[static_cast<size_t>(item_offset)].size() == config_rank + 1;
+        std::string error;
+        if (!output_layout::SameItemDims(layout.item_dims, item_offset, item_count, skip_first_dim, error)) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("runtime output ") + std::to_string(output_index) + ": " + error).c_str());
+            return RET_ERR;
+        }
+        if (!output_layout::SliceItemRange(layout.item_offsets, item_offset, item_count, byte_offset, byte_size,
+                                           error)) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("runtime output ") + std::to_string(output_index) + ": " + error).c_str());
+            return RET_ERR;
+        }
+        return RET_OK;
+    }
+
+    if (!CheckedMultiplyOutputSize(outhost_line_size_[output_index], item_count, byte_size)) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "response output size exceeds int64 range");
+        return RET_ERR;
+    }
+    if (!output_layout::SliceByteOffset(outhost_line_size_[output_index], item_offset, byte_offset)) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "response output offset exceeds int64 range");
+        return RET_ERR;
+    }
+    return RET_OK;
+}
+
 int Inference::BuildCombineResponses(const std::vector<TRITONBACKEND_Request *> &batch_tasks,
                                      const std::vector<void *> &outhost_buffer_, const std::vector<int> &batch_result,
                                      const std::vector<int> &input_offset,
@@ -1017,16 +1237,19 @@ int Inference::BuildCombineResponses(const std::vector<TRITONBACKEND_Request *> 
 {
     for (size_t i = 0; i < batch_tasks.size(); i++) {
         std::vector<int64_t> single_outsize_;
+        std::vector<int64_t> single_offset_;
         for (size_t j = 0; j < model_state_->GetOutputCount(); j++) {
-            int64_t response_size = 0;
-            if (!CheckedMultiplyOutputSize(outhost_line_size_[j], batch_result[i], response_size)) {
-                LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "response output size exceeds int64 range");
+            int64_t byte_offset = 0;
+            int64_t byte_size = 0;
+            if (BuildRequestOutputRange(j, input_offset[i], batch_result[i], outhost_line_size_, byte_offset,
+                                        byte_size) != RET_OK) {
                 return RET_ERR;
             }
-            single_outsize_.push_back(response_size);
+            single_offset_.push_back(byte_offset);
+            single_outsize_.push_back(byte_size);
         }
-        if (BuildComblineResponse(batch_tasks[i], outhost_buffer_, single_outsize_, batch_result[i], input_offset[i],
-                                  outhost_line_size_, timestamps) != RET_OK) {
+        if (BuildComblineResponse(batch_tasks[i], outhost_buffer_, single_offset_, single_outsize_, batch_result[i],
+                                  input_offset[i], timestamps) != RET_OK) {
             return RET_ERR;
         }
     }
@@ -1128,17 +1351,16 @@ int Inference::ProcessCombineRequestV2(const std::vector<TRITONBACKEND_Request *
 
 // 构建响应
 int Inference::BuildComblineResponse(TRITONBACKEND_Request *request, const std::vector<void *> &outhost_buffer_,
-                                     const std::vector<int64_t> &outsize, int batch_total, int input_offset,
-                                     const std::vector<int64_t> &outhost_line_size_,
-                                     RequestTimestamps &timestamps)
+                                     const std::vector<int64_t> &output_offsets, const std::vector<int64_t> &outsize,
+                                     int batch_total, int item_offset, RequestTimestamps &timestamps)
 
 {
     TRITONBACKEND_Response *response;
     TRITONBACKEND_ResponseNew(&response, request);
 
     for (size_t j = 0; j < model_state_->GetOutputCount(); j++) {
-        void *outhost_buffer = (BYTE_PTR)(outhost_buffer_[j] + input_offset * outhost_line_size_[j]);
-        if (BuildSingleCombineOutput(response, j, outhost_buffer, outsize[j], batch_total) != RET_OK) {
+        void *outhost_buffer = (BYTE_PTR)(outhost_buffer_[j] + output_offsets[j]);
+        if (BuildSingleCombineOutput(response, j, outhost_buffer, outsize[j], batch_total, item_offset) != RET_OK) {
             TRITONBACKEND_ResponseDelete(response);
             return RET_ERR;
         }
@@ -1168,7 +1390,7 @@ int Inference::BuildComblineResponse(TRITONBACKEND_Request *request, const std::
 
 // 构建单个输出
 int Inference::BuildSingleCombineOutput(TRITONBACKEND_Response *response, size_t output_index, void *outhost_buffer,
-                                        int64_t buffer_size, int batch_total)
+                                        int64_t buffer_size, int batch_total, int item_index)
 {
     string output_name = model_state_->GetOutputClientTensors()[output_index].name_;
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, (std::string("current  output_name ") + output_name).c_str());
@@ -1180,7 +1402,7 @@ int Inference::BuildSingleCombineOutput(TRITONBACKEND_Response *response, size_t
         size += 1;
     }
 
-    std::unique_ptr<int64_t[]> shape_out = CreateOutputShape(output_index, size, batch_total);
+    std::unique_ptr<int64_t[]> shape_out = CreateOutputShape(output_index, size, batch_total, item_index);
     if (!shape_out) {
         return RET_ERR;
     }
@@ -1209,8 +1431,43 @@ int Inference::BuildSingleCombineOutput(TRITONBACKEND_Response *response, size_t
 }
 
 // 创建输出形状数组
-std::unique_ptr<int64_t[]> Inference::CreateOutputShape(size_t output_index, uint32_t &size, int batch_total)
+std::unique_ptr<int64_t[]> Inference::CreateOutputShape(size_t output_index, uint32_t &size, int batch_total,
+                                                        int item_index)
 {
+    // 运行期取到的形状来自 GE，是否含 batch 维取决于图本身的输出 rank：
+    //   GE rank == 配置 rank      → 不含 batch 维（如 NonZero 输出 [2,N]），需要补上
+    //   GE rank == 配置 rank + 1  → 已含 batch 维（如 CRNN 输出 [N,T,C]），只改第一维
+    if (NeedsRuntimeOutputShape(output_index) && output_index < runtime_layout_.size()) {
+        const std::vector<std::vector<int64_t>> &item_dims = runtime_layout_[output_index].item_dims;
+        if (item_index >= 0 && static_cast<size_t>(item_index) < item_dims.size() &&
+            !item_dims[static_cast<size_t>(item_index)].empty()) {
+            const bool include_batch = model_state_->GetInferMode() == ModelState::InferMode::DYNAMICMODEL ||
+                                       model_state_->GetDynamicBatchSupport();
+            const std::vector<int64_t> &ge_dims = item_dims[static_cast<size_t>(item_index)];
+            const size_t config_rank = output_tensor_info_[output_index].tensor_dims_.size();
+            const bool ge_has_batch = include_batch && ge_dims.size() == config_rank + 1;
+
+            std::vector<int64_t> runtime_dims;
+            if (include_batch && !ge_has_batch) {
+                runtime_dims.reserve(ge_dims.size() + 1);
+                runtime_dims.push_back(batch_total);
+                runtime_dims.insert(runtime_dims.end(), ge_dims.begin(), ge_dims.end());
+            } else {
+                runtime_dims = ge_dims;
+                if (include_batch && !runtime_dims.empty()) {
+                    runtime_dims[0] = batch_total;
+                }
+            }
+
+            size = static_cast<uint32_t>(runtime_dims.size());
+            std::unique_ptr<int64_t[]> shape_out = std::make_unique<int64_t[]>(size);
+            for (size_t k = 0; k < runtime_dims.size(); k++) {
+                shape_out[k] = runtime_dims[k];
+            }
+            return shape_out;
+        }
+    }
+
     std::unique_ptr<int64_t[]> shape_out = std::make_unique<int64_t[]>(size);
     if (model_state_->GetInferMode() == ModelState::InferMode::DYNAMICMODEL || model_state_->GetDynamicBatchSupport()) {
         shape_out[0] = batch_total;
